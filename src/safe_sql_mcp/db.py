@@ -11,6 +11,9 @@ from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
 
+import psycopg
+import psycopg.errors
+import psycopg.rows
 from pydantic import BaseModel
 
 # Number of SQLite VM instructions between two deadline checks.
@@ -143,6 +146,107 @@ class SQLiteReadOnlyConnection(ReadOnlyDatabase):
                     {
                         "table": table,
                         "columns": [{"name": name, "type": type_} for name, type_ in columns],
+                        "row_count": row_count,
+                    }
+                )
+        return summary
+
+
+# ---------------------------------------------------------------------------
+# PostgreSQL backend
+# ---------------------------------------------------------------------------
+
+# Convenience alias for the default (tuple) row connection type.
+_PGConn = psycopg.Connection[psycopg.rows.TupleRow]
+
+
+class PostgresReadOnlyConnection(ReadOnlyDatabase):
+    """Read-only PostgreSQL backend.
+
+    Every call opens a fresh connection with:
+      • autocommit=True  — no implicit BEGIN that could be left open
+      • SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY
+      • SET default_transaction_read_only = ON
+      • SET statement_timeout = <ms>   (DoS / runaway query guard)
+    """
+
+    def __init__(self, url: str) -> None:
+        self._url = url
+        # Verify the connection string is valid at construction time.
+        with self._connect(timeout_sec=10.0):
+            pass
+
+    @contextmanager
+    def _connect(self, timeout_sec: float = 2.0) -> Iterator[_PGConn]:
+        conn: _PGConn = psycopg.connect(self._url, autocommit=True)
+        try:
+            timeout_ms = int(timeout_sec * 1000)
+            conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")
+            conn.execute("SET default_transaction_read_only = ON")
+            conn.execute(f"SET statement_timeout = {timeout_ms}")
+            yield conn
+        finally:
+            conn.close()
+
+    def execute_query(self, sql: str, max_rows: int = 100, timeout_sec: float = 2.0) -> QueryResult:
+        if max_rows < 1:
+            raise ValueError("max_rows must be at least 1")
+        if not timeout_sec > 0:
+            raise ValueError("timeout_sec must be positive")
+
+        with self._connect(timeout_sec=timeout_sec) as conn:
+            started = time.monotonic()
+            try:
+                with conn.cursor() as cursor:
+                    cursor.execute(sql)
+                    desc = cursor.description
+                    columns = [col.name for col in desc] if desc is not None else []
+                    fetched = cursor.fetchmany(max_rows + 1)
+            except psycopg.errors.QueryCanceled as exc:
+                raise QueryTimeoutError(f"query exceeded {timeout_sec}s") from exc
+            except psycopg.Error as exc:
+                raise QueryError(str(exc)) from exc
+            duration_ms = (time.monotonic() - started) * 1000
+
+        rows = [list(row) for row in fetched[:max_rows]]
+        return QueryResult(
+            columns=columns,
+            rows=rows,
+            row_count=len(rows),
+            truncated=len(fetched) > max_rows,
+            duration_ms=duration_ms,
+        )
+
+    def get_schema_summary(self) -> list[dict[str, Any]]:
+        with self._connect(timeout_sec=10.0) as conn:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = 'public' AND table_type = 'BASE TABLE' "
+                    "ORDER BY table_name"
+                )
+                tables = [row[0] for row in cur.fetchall()]
+
+            summary: list[dict[str, Any]] = []
+            for table in tables:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT column_name, data_type "
+                        "FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = %s "
+                        "ORDER BY ordinal_position",
+                        (table,),
+                    )
+                    col_rows = cur.fetchall()
+                    quoted = '"' + table.replace('"', '""') + '"'
+                    cur.execute(f"SELECT COUNT(*) FROM {quoted}")
+                    count_row = cur.fetchone()
+                    row_count: int = count_row[0] if count_row is not None else 0
+
+                summary.append(
+                    {
+                        "table": table,
+                        "columns": [{"name": c[0], "type": c[1]} for c in col_rows],
                         "row_count": row_count,
                     }
                 )

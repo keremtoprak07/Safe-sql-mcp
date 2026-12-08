@@ -18,7 +18,12 @@ from typing import Any
 from mcp.server.mcpserver import MCPServer
 
 from safe_sql_mcp.audit import AuditEntry, AuditLogger
-from safe_sql_mcp.db import QueryError, SQLiteReadOnlyConnection
+from safe_sql_mcp.db import (
+    PostgresReadOnlyConnection,
+    QueryError,
+    ReadOnlyDatabase,
+    SQLiteReadOnlyConnection,
+)
 from safe_sql_mcp.validator import SQLValidationError, validate_sql
 
 mcp = MCPServer("safe-sql-mcp")
@@ -28,12 +33,30 @@ mcp = MCPServer("safe-sql-mcp")
 # ---------------------------------------------------------------------------
 
 
-def _db_path() -> Path:
-    return Path(os.environ.get("SAFE_SQL_DB_PATH", "./demo_ecommerce.db"))
-
-
 def _audit_path() -> Path:
     return Path(os.environ.get("SAFE_SQL_AUDIT_PATH", "./audit.jsonl"))
+
+
+def _is_postgres() -> bool:
+    url = os.environ.get("SAFE_SQL_DB_URL", "")
+    path = os.environ.get("SAFE_SQL_DB_PATH", "")
+    return url.startswith(("postgresql://", "postgres://")) or path.startswith(
+        ("postgresql://", "postgres://")
+    )
+
+
+def _get_db() -> ReadOnlyDatabase:
+    url = os.environ.get("SAFE_SQL_DB_URL", "")
+    path = os.environ.get("SAFE_SQL_DB_PATH", "./demo_ecommerce.db")
+    if url:
+        return PostgresReadOnlyConnection(url)
+    if path.startswith(("postgresql://", "postgres://")):
+        return PostgresReadOnlyConnection(path)
+    return SQLiteReadOnlyConnection(Path(path))
+
+
+def _get_dialect() -> str:
+    return "postgres" if _is_postgres() else "sqlite"
 
 
 # ---------------------------------------------------------------------------
@@ -54,7 +77,7 @@ def query_database(sql: str, max_rows: int = 100) -> dict[str, Any]:
 
     # Layer 1: AST validation
     try:
-        normalized = validate_sql(sql)
+        normalized = validate_sql(sql, dialect=_get_dialect())
     except SQLValidationError as exc:
         audit.log(
             AuditEntry(
@@ -69,7 +92,7 @@ def query_database(sql: str, max_rows: int = 100) -> dict[str, Any]:
         return {"error": str(exc), "blocked": True}
 
     # Layers 2–4: execute on the read-only connection
-    db = SQLiteReadOnlyConnection(_db_path())
+    db = _get_db()
     try:
         result = db.execute_query(normalized, max_rows=max_rows)
     except QueryError as exc:
@@ -108,8 +131,7 @@ def query_database(sql: str, max_rows: int = 100) -> dict[str, Any]:
 @mcp.tool()
 def list_tables() -> list[dict[str, Any]]:
     """Return every table with its column definitions and row count."""
-    db = SQLiteReadOnlyConnection(_db_path())
-    return db.get_schema_summary()
+    return _get_db().get_schema_summary()
 
 
 @mcp.tool()
@@ -127,8 +149,7 @@ def get_audit_log(limit: int = 20) -> list[dict[str, Any]]:
 @mcp.resource("db://schema")
 def db_schema() -> str:
     """Full database schema rendered as Markdown."""
-    db = SQLiteReadOnlyConnection(_db_path())
-    summary = db.get_schema_summary()
+    summary = _get_db().get_schema_summary()
     lines: list[str] = ["# Database Schema", ""]
     for table in summary:
         lines.append(f"## {table['table']} ({table['row_count']} rows)")
